@@ -13,13 +13,14 @@ import struct
 import subprocess
 import csv
 import shutil
+import queue
 import numpy as np
 import cv2
 from threading import Thread, Lock
 from datetime import datetime
 from pathlib import Path
 import logging
-from flask import Flask, render_template, jsonify, send_file, request, redirect
+from flask import Flask, render_template, jsonify, send_file, request, redirect, Response, stream_with_context
 from ultralytics import YOLO
 import base64
 
@@ -755,6 +756,105 @@ class WildfireServer:
             db.record_prediction_run(run_date_str, date_str, str(out_path), max_raw)
 
             return jsonify({'ok': True, 'date': date_str, 'rows': row_count})
+
+        @self.app.route('/api/prediction/regenerate_stream')
+        def prediction_regenerate_stream():
+            """Same job as /api/prediction/regenerate, but as a live SSE
+            stream of predict.py's own stdout/stderr -- so a slow run shows
+            its actual progress (which batch, which retry, how close to the
+            timeout) instead of a blind multi-minute wait. GET + query
+            param because the browser's EventSource API only supports GET.
+
+            A reader thread feeds lines into a queue so the generator can
+            poll with a timeout and emit periodic heartbeats even when
+            predict.py goes quiet (e.g. sleeping through a 429 backoff) --
+            that keeps the SSE connection alive through idle-connection
+            proxies and lets the 900s budget be enforced on a wall-clock
+            basis, not just "whenever the next line happens to arrive."
+            """
+            date_str = request.args.get('date', '')
+            try:
+                datetime.strptime(date_str, '%Y-%m-%d')
+            except ValueError:
+                return jsonify({'ok': False, 'error': 'date must be in YYYY-MM-DD format'}), 400
+
+            run_date_str = datetime.now().strftime('%Y-%m-%d')
+            out_path = PREDICTION_OUTPUT_DIR / f'risk_map_{date_str}_run{run_date_str}.csv'
+            timeout_s = 900
+
+            def generate():
+                logger.info(f"Regenerating fire risk prediction for {date_str} (streaming)")
+                PREDICTION_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+                proc = subprocess.Popen(
+                    [str(PREDICTION_PYTHON), '-u', str(PREDICTION_SCRIPT), '--date', date_str, '--out', str(out_path)],
+                    cwd=str(PREDICTION_ROOT),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+
+                lines = queue.Queue()
+
+                def reader():
+                    for line in proc.stdout:
+                        lines.put(line)
+                    lines.put(None)  # sentinel: predict.py's stdout closed
+
+                Thread(target=reader, daemon=True).start()
+
+                start = time.monotonic()
+                timed_out = False
+                while True:
+                    try:
+                        line = lines.get(timeout=1.0)
+                    except queue.Empty:
+                        if time.monotonic() - start > timeout_s:
+                            timed_out = True
+                            proc.kill()
+                            break
+                        yield ": heartbeat\n\n"
+                        continue
+                    if line is None:
+                        break
+                    yield f"data: {line.rstrip()}\n\n"
+                    if time.monotonic() - start > timeout_s:
+                        timed_out = True
+                        proc.kill()
+                        break
+
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+
+                if timed_out:
+                    err = f'predict.py timed out after {timeout_s}s'
+                    logger.error(f"predict.py timed out for {date_str}")
+                    yield f"data: [{err}, process killed]\n\n"
+                    yield f"event: done\ndata: {json.dumps({'ok': False, 'error': err})}\n\n"
+                    return
+
+                if proc.returncode != 0:
+                    err = f'predict.py exited with code {proc.returncode}'
+                    logger.error(f"predict.py failed for {date_str}: {err}")
+                    yield f"event: done\ndata: {json.dumps({'ok': False, 'error': err})}\n\n"
+                    return
+
+                row_count, max_raw = scheduler_mod.summarize_risk_csv(out_path)
+                try:
+                    shutil.copyfile(out_path, PREDICTION_RISK_CSV)
+                except OSError:
+                    pass
+                db.record_prediction_run(run_date_str, date_str, str(out_path), max_raw)
+
+                yield f"event: done\ndata: {json.dumps({'ok': True, 'date': date_str, 'rows': row_count})}\n\n"
+
+            return Response(
+                stream_with_context(generate()),
+                mimetype='text/event-stream',
+                headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+            )
 
     def _encode_image(self, img, is_bgr=False):
         """Encode image to base64 string"""

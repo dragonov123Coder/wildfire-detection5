@@ -80,6 +80,24 @@ def downsample_negatives(df, ratio, seed):
     return out, fraction
 
 
+def sample_random_cell_years(grid_df, existing_cell_years, config, n_extra, seed):
+    """Sample n_extra additional (cell_id, year) pairs uniformly at random
+    from the full grid x training date range, independent of which
+    cell-years happen to contain a sampled fire.
+
+    build_sampled_dataset's negatives would otherwise only ever come from
+    cell-years that already contain a positive -- a "fire-experienced
+    geography" sample, not a representative one. These extra pairs give it
+    access to ordinary, possibly fire-free cell-years too, at a cost that
+    scales directly with n_extra rather than the full grid."""
+    years = pd.date_range(config["dates"]["train_start"], config["dates"]["train_end"], freq="YS").year
+    all_pairs = pd.MultiIndex.from_product([grid_df["cell_id"], years], names=["cell_id", "year"]).to_frame(index=False)
+    existing_idx = pd.MultiIndex.from_frame(existing_cell_years[["cell_id", "year"]])
+    candidates = all_pairs[~pd.MultiIndex.from_frame(all_pairs[["cell_id", "year"]]).isin(existing_idx)]
+    n = min(n_extra, len(candidates))
+    return candidates.sample(n=n, random_state=seed).reset_index(drop=True)
+
+
 def fetch_weather_and_fwi_for_cell_years(cell_years, grid_df, config):
     """Fetch weather and compute FWI only for the specific (cell, year) pairs
     needed -- one full calendar year per year needed, not the full grid or
@@ -111,24 +129,31 @@ def fetch_weather_and_fwi_for_cell_years(cell_years, grid_df, config):
     return pd.concat(fwi_frames, ignore_index=True)
 
 
-def build_sampled_dataset(config, grid_df, n_positive, neg_pos_ratio, seed):
+def build_sampled_dataset(config, grid_df, n_positive, neg_pos_ratio, seed, n_negative_cell_years=0):
     """Build a small training table by sampling a fixed number of positive
-    fire cell-days and fetching weather ONLY for the cell-years those
-    positives touch, drawing negatives from other days in that same
-    already-fetched cell-year pool (zero extra API cost). This trades
-    representativeness of the full Alberta grid for a drastically smaller
-    API footprint -- appropriate for fast local iteration/testing under a
-    tight request budget, not as the final production dataset (see the
-    caveat printed at the end about what the resulting risk scores mean).
+    fire cell-days, fetching weather for the cell-years those positives
+    touch PLUS an independently-sampled set of n_negative_cell_years random
+    cell-years from the rest of the grid, and drawing negatives from that
+    combined pool. The extra random cell-years are what keep the negative
+    class from being exclusively "fire-experienced geography" -- see
+    sample_random_cell_years. API cost scales with n_negative_cell_years,
+    not the full grid, so it stays controllable for fast local iteration.
     """
     print("Loading fire labels...")
     labels = fl.build_fire_labels(config, grid_df)
+    all_fire_idx = pd.MultiIndex.from_frame(labels[["cell_id", "date"]])
 
     n = min(n_positive, len(labels))
     print(f"Sampling {n} of {len(labels)} positive fire cell-days...")
     positive_labels = labels.sample(n=n, random_state=seed).reset_index(drop=True)
     positive_labels["year"] = pd.to_datetime(positive_labels["date"]).dt.year
     cell_years = positive_labels[["cell_id", "year"]].drop_duplicates().reset_index(drop=True)
+    print(f"  -> {len(cell_years)} unique (cell, year) pairs touch a sampled fire")
+
+    if n_negative_cell_years > 0:
+        extra_cell_years = sample_random_cell_years(grid_df, cell_years, config, n_negative_cell_years, seed)
+        print(f"  -> adding {len(extra_cell_years)} independently-sampled cell-years for a representative negative pool")
+        cell_years = pd.concat([cell_years, extra_cell_years], ignore_index=True)
     print(f"  -> {len(cell_years)} unique (cell, year) pairs to fetch weather for")
 
     print("Fetching weather + computing FWI for sampled cell-years only...")
@@ -137,10 +162,13 @@ def build_sampled_dataset(config, grid_df, n_positive, neg_pos_ratio, seed):
 
     n_negative_target = max(int(round(n * neg_pos_ratio)), 0)
     fwi_idx = pd.MultiIndex.from_frame(fwi_df[["cell_id", "date"]])
-    pos_idx = pd.MultiIndex.from_frame(positive_labels[["cell_id", "date"]])
-    negative_candidates = fwi_df[~fwi_idx.isin(pos_idx)]
+    # Exclude every known fire day, not just the ones sampled as positives --
+    # a cell-year can easily contain fire days beyond whichever single one
+    # got drawn into positive_labels, and those would otherwise leak into
+    # the negative pool mislabeled as fire==0.
+    negative_candidates = fwi_df[~fwi_idx.isin(all_fire_idx)]
     n_negative = min(n_negative_target, len(negative_candidates))
-    print(f"Sampling {n_negative} negative (non-fire) examples from the same cell-years (no extra API calls)...")
+    print(f"Sampling {n_negative} negative (non-fire) examples from the combined cell-year pool...")
     negative_rows = negative_candidates.sample(n=n_negative, random_state=seed).reset_index(drop=True)
     negative_rows["fire"] = 0
 
@@ -165,13 +193,22 @@ def build_sampled_dataset(config, grid_df, n_positive, neg_pos_ratio, seed):
     df = df.sample(frac=1, random_state=seed).reset_index(drop=True)
 
     fraction = n_negative / len(negative_candidates) if len(negative_candidates) > 0 else 1.0
-    print(
-        "\nNOTE: this dataset only draws from cell-years that had at least one recorded fire "
-        "(a fire-experienced-geography sample, not a uniform random sample of all Alberta cells/days). "
-        "Treat risk_score as a relative ranking within fire-prone conditions, not a calibrated absolute "
-        "probability across the whole province -- for that, rerun with build_full_dataset() once the full "
-        "grid weather pull completes."
-    )
+    if n_negative_cell_years > 0:
+        print(
+            f"\nNOTE: negatives are drawn from {len(cell_years)} cell-years ({len(cell_years) - n_negative_cell_years} "
+            f"touching a sampled fire + {n_negative_cell_years} independently random), not the full grid x date "
+            "range -- still a bounded sample, not literally every Alberta cell-day, but no longer restricted to "
+            "fire-experienced geography. For a true population sample with no selection bias at all, use "
+            "build_full_dataset()."
+        )
+    else:
+        print(
+            "\nNOTE: this dataset only draws from cell-years that had at least one recorded fire "
+            "(a fire-experienced-geography sample, not a uniform random sample of all Alberta cells/days). "
+            "Treat risk_score as a relative ranking within fire-prone conditions, not a calibrated absolute "
+            "probability across the whole province -- for that, rerun with build_full_dataset() once the full "
+            "grid weather pull completes."
+        )
     return df, fraction
 
 
@@ -227,7 +264,10 @@ def main():
         n_positive = config["training"]["n_positive_samples"]
         ratio = config["training"]["positive_negative_ratio"]
         seed = config["training"]["random_seed"]
-        sampled, neg_sampling_fraction = build_sampled_dataset(config, grid_df, n_positive, ratio, seed)
+        n_negative_cell_years = config["training"].get("n_negative_cell_years", 0)
+        sampled, neg_sampling_fraction = build_sampled_dataset(
+            config, grid_df, n_positive, ratio, seed, n_negative_cell_years
+        )
 
     print(f"Final dataset: {len(sampled)} rows, {sampled['fire'].sum()} positive")
     print(f"Negative sampling fraction: {neg_sampling_fraction:.6f}")

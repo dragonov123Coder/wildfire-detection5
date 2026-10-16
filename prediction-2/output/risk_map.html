@@ -141,6 +141,23 @@
   }
   #regenerate-btn:disabled { opacity: 0.5; cursor: default; }
   #regenerate-status { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
+  #regenerate-log {
+    display: none;
+    margin-top: 6px;
+    max-height: 220px;
+    overflow-y: auto;
+    background: #0b0b0b;
+    color: #c3e6c3;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 11px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  #regenerate-log .err { color: #ff8a8a; }
   #forecast-hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
   #main { flex: 1; position: relative; min-height: 0; }
   #map { position: absolute; inset: 0; }
@@ -202,12 +219,11 @@
       <div class="panel" id="forecast-panel">
         <div class="panel-title">Forecast</div>
         <select id="date-select"><option value="">Loading dates&hellip;</option></select>
-        <details id="advanced-details">
           <summary>Regenerate a specific date</summary>
           <input type="date" id="forecast-date" />
           <button id="regenerate-btn">Regenerate</button>
           <div id="regenerate-status"></div>
-        </details>
+          <pre id="regenerate-log"></pre>
         <div id="forecast-hint"></div>
       </div>
 
@@ -467,36 +483,67 @@ if (!SERVER_MODE) {
   forecastHint.textContent = "Short-range dates (within ~1 week) are most reliable. Soil moisture and weather forecasts both degrade further out.";
 }
 
-regenerateBtn.addEventListener("click", async () => {
+const regenerateLog = document.getElementById("regenerate-log");
+let regenerateSource = null;
+
+function logLine(text, isErr) {
+  const line = document.createElement("div");
+  if (isErr) line.className = "err";
+  line.textContent = text;
+  regenerateLog.appendChild(line);
+  regenerateLog.scrollTop = regenerateLog.scrollHeight;
+}
+
+regenerateBtn.addEventListener("click", () => {
   const date = forecastDateInput.value;
   if (!date) {
     regenerateStatus.textContent = "Pick a date first.";
     return;
   }
+  if (regenerateSource) regenerateSource.close();
+
   regenerateBtn.disabled = true;
   forecastDateInput.disabled = true;
   regenerateStatus.textContent = "Regenerating… this can take a few minutes.";
-  try {
-    const resp = await fetch("/api/prediction/regenerate", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ date }),
-    });
-    const body = await resp.json().catch(() => ({}));
-    if (!resp.ok || !body.ok) {
-      regenerateStatus.textContent = "Failed: " + (body.error || resp.statusText);
+  regenerateLog.textContent = "";
+  regenerateLog.style.display = "block";
+
+  const src = new EventSource(`/api/prediction/regenerate_stream?date=${encodeURIComponent(date)}`);
+  regenerateSource = src;
+
+  src.onmessage = (e) => logLine(e.data);
+
+  src.addEventListener("done", async (e) => {
+    src.close();
+    regenerateSource = null;
+    let body = {};
+    try { body = JSON.parse(e.data); } catch {}
+    if (!body.ok) {
+      regenerateStatus.textContent = "Failed: " + (body.error || "unknown error");
+      logLine(body.error || "unknown error", true);
     } else {
       regenerateStatus.textContent = `Done — ${body.rows} cells for ${body.date}.`;
       await loadAvailableDates();
       dateSelect.value = body.date;
       await loadByDate(body.date);
     }
-  } catch (err) {
-    regenerateStatus.textContent = "Request failed: " + err.message;
-  } finally {
     regenerateBtn.disabled = false;
     forecastDateInput.disabled = false;
-  }
+  });
+
+  src.onerror = () => {
+    // Fires on a dropped connection as well as a clean server-side close;
+    // only treat it as a real failure if we never got a "done" event (the
+    // handler above already closed+cleared regenerateSource on success).
+    if (regenerateSource) {
+      src.close();
+      regenerateSource = null;
+      regenerateStatus.textContent = "Connection to server lost.";
+      logLine("[connection to server lost]", true);
+      regenerateBtn.disabled = false;
+      forecastDateInput.disabled = false;
+    }
+  };
 });
 </script>
 </body>

@@ -187,6 +187,16 @@ def is_first_prediction_run() -> bool:
     return row['n'] == 0
 
 
+def has_run_for_date(run_date: str) -> bool:
+    """Whether any prediction run is already on record for this run_date --
+    used on process startup to decide whether to catch up immediately
+    rather than wait for the next 5:05 AM trigger, which may not come if
+    the process doesn't stay alive that long (sleep/suspend, restarts)."""
+    conn = get_connection()
+    row = conn.execute("SELECT 1 FROM prediction_runs WHERE run_date = ? LIMIT 1", (run_date,)).fetchone()
+    return row is not None
+
+
 def notification_already_sent(run_date: str) -> bool:
     conn = get_connection()
     row = conn.execute("SELECT 1 FROM notifications WHERE run_date = ?", (run_date,)).fetchone()

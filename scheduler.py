@@ -132,16 +132,26 @@ def _maybe_notify(run_date_str: str, max_raw: float, target_date_str: str):
 
 
 def init_scheduler() -> BackgroundScheduler:
-    """Register the 5:05 AM daily job. If this is a fresh install (no prior
-    prediction runs on record), also kick off the bootstrap week
-    immediately in the background so the UI has data without waiting for
-    the next 5 AM."""
+    """Register the 5:05 AM daily job, and immediately catch up in the
+    background if today's run hasn't happened yet.
+
+    The in-process cron trigger only fires if this process happens to be
+    alive at exactly 5:05 AM -- sleep/suspend or a restart any time after
+    that moment silently skips the day otherwise (there's no persistence
+    across process restarts). Checking "has today run" on every startup,
+    not just the very first run ever, means any restart -- whether from a
+    missed overnight trigger, a crash, or a manual stop -- fills the gap
+    right away instead of waiting on the next exact-moment trigger. On a
+    genuinely fresh install this also naturally runs the bootstrap week,
+    since run_daily_predictions decides that from db.is_first_prediction_run()
+    internally."""
     db.init_db()
     scheduler = BackgroundScheduler()
     scheduler.add_job(run_daily_predictions, 'cron', hour=5, minute=5, id='daily_prediction')
     scheduler.start()
 
-    if db.is_first_prediction_run():
+    today_str = date.today().strftime('%Y-%m-%d')
+    if not db.has_run_for_date(today_str):
         import threading
         threading.Thread(target=run_daily_predictions, daemon=True).start()
 
