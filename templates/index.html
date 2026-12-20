@@ -36,7 +36,7 @@
 
         .button-grid {
             display: grid;
-            grid-template-columns: 1fr 1fr;
+            grid-template-columns: 1fr 1fr 1fr;
             gap: 22px;
             margin-bottom: 36px;
         }
@@ -68,6 +68,7 @@
         }
         .button-card.units .card-icon { background: color-mix(in srgb, var(--accent-2) 16%, transparent); color: var(--accent-2); }
         .button-card.prediction .card-icon { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+        .button-card.capture .card-icon { background: color-mix(in srgb, var(--success) 16%, transparent); color: var(--success); }
 
         .button-title { font-size: 1.2rem; font-weight: 600; }
         .button-description { font-size: 0.9rem; color: var(--text-muted); line-height: 1.5; }
@@ -104,6 +105,12 @@
                 <div class="card-icon">{{ icons.map_pin(30) }}</div>
                 <div class="button-title">Prediction Map</div>
                 <div class="button-description">Fire risk forecasts and one-click unit deployment</div>
+            </a>
+
+            <a href="/capture" class="button-card capture card">
+                <div class="card-icon">{{ icons.camera(30) }}</div>
+                <div class="button-title">Phone Capture</div>
+                <div class="button-description">Use this phone's camera as an RGB-only monitoring unit</div>
             </a>
         </div>
 

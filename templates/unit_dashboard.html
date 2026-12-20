@@ -38,7 +38,11 @@
         <main>
             <div id="awaiting-banner" class="awaiting-banner" hidden>
                 {{ icons.server(20) }}
+                {% if unit.kind == 'rgb_only' %}
+                <span>Awaiting first frame from this unit's phone&hellip;</span>
+                {% else %}
                 <span>Awaiting first connection from this unit's Raspberry Pi&hellip;</span>
+                {% endif %}
             </div>
 
             <div class="video-grid">
@@ -50,6 +54,14 @@
                     </div>
                 </div>
 
+                {% if unit.kind == 'rgb_only' %}
+                <div class="video-panel">
+                    <h2>{{ icons.thermometer(15) }} Thermal Camera</h2>
+                    <div class="video-container">
+                        <div class="no-signal">No thermal sensor on this unit</div>
+                    </div>
+                </div>
+                {% else %}
                 <div class="video-panel">
                     <h2>{{ icons.thermometer(15) }} Thermal Camera</h2>
                     <div class="video-container">
@@ -71,6 +83,7 @@
                         </div>
                     </div>
                 </div>
+                {% endif %}
             </div>
 
             <div class="confidence-panel">

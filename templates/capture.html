@@ -1,0 +1,32 @@
+{% import '_icons.html' as icons %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Phone Capture &middot; Wildfire Detection</title>
+    <link rel="stylesheet" href="/static/app.css">
+    <style>
+        body { min-height: 100vh; display: flex; justify-content: center; align-items: center; }
+        .container { text-align: center; max-width: 480px; width: calc(100% - 40px); padding: 28px; }
+        .brand { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 4px; }
+        .brand .icon { color: var(--accent); }
+        h1 { font-size: 1.3rem; margin: 0; font-weight: 700; }
+        #status-text { color: var(--text-secondary); font-size: 0.95rem; min-height: 1.4em; margin: 10px 0; }
+        #status-text.error { color: var(--danger); }
+        video { width: 100%; border-radius: 10px; background: #000; display: block; }
+        .dash-link { margin-top: 16px; }
+        .hint { color: var(--text-muted); font-size: 0.8rem; margin-top: 20px; line-height: 1.5; }
+    </style>
+</head>
+<body>
+    <div class="container card fade-rise">
+        <div class="brand">{{ icons.camera(22) }}<h1>Phone Capture</h1></div>
+        <p id="status-text">Starting&hellip;</p>
+        <video id="preview" autoplay muted playsinline></video>
+        <a id="dash-link" class="btn btn-primary dash-link" href="#" hidden>View this unit&rsquo;s dashboard</a>
+        <p class="hint">Keep this tab open and the screen on &mdash; capture stops when the browser backgrounds this page.</p>
+    </div>
+    <script src="/static/capture.js"></script>
+</body>
+</html>

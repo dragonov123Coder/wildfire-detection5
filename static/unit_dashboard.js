@@ -117,14 +117,16 @@ class UnitDashboard {
         const now = new Date();
         this.elements.lastUpdate.textContent = now.toLocaleTimeString();
 
-        if (data.temperature) {
-            this.elements.tempMin.textContent = data.temperature.min.toFixed(1) + '°C';
-            this.elements.tempAvg.textContent = data.temperature.avg.toFixed(1) + '°C';
-            this.elements.tempMax.textContent = data.temperature.max.toFixed(1) + '°C';
-        } else {
-            this.elements.tempMin.textContent = '--°C';
-            this.elements.tempAvg.textContent = '--°C';
-            this.elements.tempMax.textContent = '--°C';
+        if (this.elements.tempMin) {
+            if (data.temperature) {
+                this.elements.tempMin.textContent = data.temperature.min.toFixed(1) + '°C';
+                this.elements.tempAvg.textContent = data.temperature.avg.toFixed(1) + '°C';
+                this.elements.tempMax.textContent = data.temperature.max.toFixed(1) + '°C';
+            } else {
+                this.elements.tempMin.textContent = '--°C';
+                this.elements.tempAvg.textContent = '--°C';
+                this.elements.tempMax.textContent = '--°C';
+            }
         }
     }
 
@@ -133,6 +135,7 @@ class UnitDashboard {
     }
 
     updateImage(imgElement, base64Data) {
+        if (!imgElement) return;
         if (base64Data) {
             imgElement.src = 'data:image/jpeg;base64,' + base64Data;
             imgElement.classList.add('active');
@@ -170,7 +173,7 @@ class UnitDashboard {
         this.elements.connLabel.textContent = 'Connection error';
         this.elements.connDot.className = 'status-dot offline';
         this.elements.rgbFeed.classList.remove('active');
-        this.elements.thermalFeed.classList.remove('active');
+        if (this.elements.thermalFeed) this.elements.thermalFeed.classList.remove('active');
     }
 }
 

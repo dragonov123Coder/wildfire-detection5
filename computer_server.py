@@ -82,6 +82,7 @@ class UnitState:
     def __init__(self, unit_id):
         self.unit_id = unit_id
         self.lock = Lock()
+        self.kind = 'rgb_thermal'  # or 'rgb_only' (phone/IP-cam) -- set from db on first contact
         self.latest_rgb = None
         self.latest_thermal = None
         self.latest_gps_data = None
@@ -261,20 +262,39 @@ class ConfidenceFusion:
         # Final threshold for fire detection
         self.FIRE_DETECTION_THRESHOLD = self.config['fire_detection_threshold']
 
+        # rgb_only units (phones/IP-cams) have no thermal corroboration, so
+        # their fused confidence is structurally lower for the same real
+        # fire -- relax the bar for them specifically rather than the base
+        # threshold everyone else uses.
+        self.RGB_ONLY_FIRE_DETECTION_THRESHOLD = max(0.0, self.FIRE_DETECTION_THRESHOLD - 0.15)
+
         # Component alert thresholds
         self.THERMAL_ALERT_THRESHOLD = self.config['thermal_alert_threshold']
         self.RGB_FIRE_ALERT_THRESHOLD = self.config['rgb_fire_alert_threshold']
         self.RGB_SMOKE_ALERT_THRESHOLD = self.config['rgb_smoke_alert_threshold']
 
-        logger.info(f"ConfidenceFusion initialized - Weights: Thermal={self.THERMAL_WEIGHT}, Fire={self.RGB_FIRE_WEIGHT}, Smoke={self.RGB_SMOKE_WEIGHT}, Threshold={self.FIRE_DETECTION_THRESHOLD}")
+        logger.info(f"ConfidenceFusion initialized - Weights: Thermal={self.THERMAL_WEIGHT}, Fire={self.RGB_FIRE_WEIGHT}, Smoke={self.RGB_SMOKE_WEIGHT}, Threshold={self.FIRE_DETECTION_THRESHOLD} (rgb_only: {self.RGB_ONLY_FIRE_DETECTION_THRESHOLD})")
 
-    def fuse(self, thermal_conf, rgb_fire_conf, rgb_smoke_conf):
-        """Compute fused fire confidence score. Returns (confidence, breakdown)."""
-        thermal_contrib = float(thermal_conf) * self.THERMAL_WEIGHT
-        fire_contrib = float(rgb_fire_conf) * self.RGB_FIRE_WEIGHT
-        smoke_contrib = float(rgb_smoke_conf) * self.RGB_SMOKE_WEIGHT
+    def fuse(self, thermal_conf, rgb_fire_conf, rgb_smoke_conf, kind='rgb_thermal'):
+        """Compute fused fire confidence score. Returns (confidence, breakdown).
 
-        final_confidence = thermal_contrib + fire_contrib + smoke_contrib
+        rgb_only units have no thermal sensor to weigh against, so the
+        THERMAL/RGB_FIRE weights (calibrated for a three-way fusion) don't
+        apply -- fire confidence counts at face value. Smoke keeps its
+        RGB_SMOKE_WEIGHT discount even here: the smoke class is prone to
+        false positives (e.g. misreading a face/skin tone as smoke), so it
+        stays a minor adding factor rather than being able to trip an alert
+        on its own."""
+        if kind == 'rgb_only':
+            thermal_contrib = 0.0
+            fire_contrib = float(rgb_fire_conf)
+            smoke_contrib = float(rgb_smoke_conf) * self.RGB_SMOKE_WEIGHT
+            final_confidence = min(1.0, fire_contrib + smoke_contrib)
+        else:
+            thermal_contrib = float(thermal_conf) * self.THERMAL_WEIGHT
+            fire_contrib = float(rgb_fire_conf) * self.RGB_FIRE_WEIGHT
+            smoke_contrib = float(rgb_smoke_conf) * self.RGB_SMOKE_WEIGHT
+            final_confidence = thermal_contrib + fire_contrib + smoke_contrib
 
         breakdown = {
             'thermal': thermal_contrib,
@@ -340,9 +360,10 @@ class DataReceiver:
                 logger.warning(f"Rejecting connection from {addr}: no unit_id in packet")
                 return
 
-            if db.get_unit(unit_id) is None:
+            unit_row = db.get_unit(unit_id)
+            if unit_row is None:
                 logger.warning(f"Unknown unit_id {unit_id!r} from {addr} -- auto-registering as an unnamed unit")
-                db.create_unit(name=f"Unnamed ({unit_id})", lat=None, lon=None, unit_id=unit_id)
+                unit_row = db.create_unit(name=f"Unnamed ({unit_id})", lat=None, lon=None, unit_id=unit_id)
 
             db.set_unit_status(unit_id, 'online')
             db.touch_unit_last_seen(unit_id)
@@ -351,6 +372,7 @@ class DataReceiver:
 
             state = self._get_or_create_state(unit_id)
             with state.lock:
+                state.kind = unit_row.get('kind', 'rgb_thermal')
                 state.connected = True
                 state.latest_rgb = rgb_frame
                 state.latest_thermal = thermal_frame
@@ -386,6 +408,33 @@ class DataReceiver:
                         state.connected = False
                 db.set_unit_status(unit_id, 'offline')
                 logger.info(f"Unit {unit_id} disconnected")
+
+    def ingest_http_frame(self, unit_id, rgb_frame, gps_data):
+        """Ingest one RGB frame received over HTTP (a phone's capture page),
+        updating the same per-unit state the TCP path uses so the rest of
+        the pipeline (_process_loop, the dashboard) can't tell the
+        difference. Unlike a Pi's long-lived socket, each HTTP POST is its
+        own short-lived connection, so there's no "disconnect" event here --
+        _process_loop's staleness reaper is what eventually marks the unit
+        offline if frames stop arriving."""
+        unit_row = db.get_unit(unit_id)
+        if unit_row is None:
+            return False
+
+        state = self._get_or_create_state(unit_id)
+        with state.lock:
+            state.kind = unit_row.get('kind', 'rgb_thermal')
+            state.connected = True
+            state.latest_rgb = rgb_frame
+            if gps_data:
+                state.latest_gps_data = gps_data
+            state.last_seen_monotonic = time.monotonic()
+
+        if gps_data:
+            db.set_unit_location_if_unset(unit_id, gps_data.get('lat'), gps_data.get('lon'))
+        db.set_unit_status(unit_id, 'online')
+        db.touch_unit_last_seen(unit_id)
+        return True
 
     def _get_or_create_state(self, unit_id):
         with self.units_lock:
@@ -563,7 +612,16 @@ class WildfireServer:
         client_config['unit_id'] = unit_id
         return {'client': client_config}
 
-    def _thresholds(self):
+    def _thresholds(self, kind='rgb_thermal'):
+        if kind == 'rgb_only':
+            # See ConfidenceFusion.fuse: fire counts at face value (max
+            # contribution 1.0), smoke keeps its discount (max RGB_SMOKE_WEIGHT).
+            return {
+                'fire_detection': self.fusion.RGB_ONLY_FIRE_DETECTION_THRESHOLD,
+                'thermal_weight': 0.0,
+                'rgb_fire_weight': 1.0,
+                'rgb_smoke_weight': self.fusion.RGB_SMOKE_WEIGHT
+            }
         return {
             'fire_detection': self.fusion.FIRE_DETECTION_THRESHOLD,
             'thermal_weight': self.fusion.THERMAL_WEIGHT,
@@ -593,6 +651,13 @@ class WildfireServer:
                 return render_template('unit_not_found.html', unit_id=unit_id), 404
             return render_template('unit_dashboard.html', unit=unit)
 
+        @self.app.route('/capture')
+        def capture_page():
+            """A phone visits this page over the LAN to turn itself into an
+            rgb_only monitoring unit -- registers itself (if not already
+            paired) and starts streaming frames via capture.js."""
+            return render_template('capture.html')
+
         @self.app.route('/api/units', methods=['GET'])
         def api_units_list():
             units = db.list_units()
@@ -617,6 +682,63 @@ class WildfireServer:
             unit = db.create_unit(name=name, lat=lat, lon=lon)
             unit['config_snippet'] = self._build_config_snippet(unit['unit_id'])
             return jsonify(unit), 201
+
+        @self.app.route('/api/units/register_phone', methods=['POST'])
+        def api_register_phone():
+            """Self-registration for the /capture page -- unlike
+            api_units_create, lat/lon aren't required up front (the phone
+            may not have a GPS fix yet, or may deny location access), and
+            the unit is always created as kind='rgb_only'."""
+            body = request.get_json(silent=True) or {}
+            lat, lon = body.get('lat'), body.get('lon')
+            try:
+                lat = float(lat) if lat is not None else None
+                lon = float(lon) if lon is not None else None
+            except (TypeError, ValueError):
+                lat = lon = None
+            name = f"Phone ({datetime.now().strftime('%H:%M:%S')})"
+            unit = db.create_unit(name=name, lat=lat, lon=lon, kind='rgb_only')
+            logger.info(f"Registered phone unit {unit['unit_id']}")
+            return jsonify(unit), 201
+
+        @self.app.route('/api/units/<unit_id>/frame', methods=['POST'])
+        def api_unit_frame(unit_id):
+            """Frame ingest for rgb_only units (phones/IP-cams) that can't
+            speak DataReceiver's raw-numpy TCP protocol -- a plain JPEG
+            over HTTP instead, one frame per request. Requires the unit to
+            already be registered (via register_phone), unlike the TCP
+            path's auto-register-on-connect convenience for Pis."""
+            if db.get_unit(unit_id) is None:
+                return jsonify({'error': 'not found -- register via /api/units/register_phone first'}), 404
+
+            file = request.files.get('frame')
+            if file is None:
+                return jsonify({'error': 'missing frame file'}), 400
+
+            jpeg_bytes = np.frombuffer(file.read(), dtype=np.uint8)
+            # cv2.imdecode's BGR output is passed straight through as "rgb_frame"
+            # (no cvtColor) to match what the rest of the pipeline actually
+            # expects: picamera2's "RGB888" format is BGR-ordered in memory
+            # despite the name, so RGBProcessor/YOLO was trained on BGR arrays.
+            # Actually converting to RGB here measurably degrades detection
+            # (verified: the model.pt fire class drops from ~0.88 to a
+            # misclassified "smoke" ~0.28 confidence on an RGB-converted
+            # frame vs. the same frame left as BGR).
+            rgb_frame = cv2.imdecode(jpeg_bytes, cv2.IMREAD_COLOR)
+            if rgb_frame is None:
+                return jsonify({'error': 'could not decode frame as an image'}), 400
+
+            gps_data = None
+            try:
+                lat = request.form.get('lat')
+                lon = request.form.get('lon')
+                if lat is not None and lon is not None:
+                    gps_data = {'lat': float(lat), 'lon': float(lon)}
+            except (TypeError, ValueError):
+                gps_data = None
+
+            self.receiver.ingest_http_frame(unit_id, rgb_frame, gps_data)
+            return jsonify({'ok': True})
 
         @self.app.route('/api/units/<unit_id>')
         def api_units_detail(unit_id):
@@ -655,7 +777,7 @@ class WildfireServer:
                     'breakdown': {},
                     'fire_count': 0,
                     'temperature': None,
-                    'thresholds': self._thresholds(),
+                    'thresholds': self._thresholds(unit.get('kind', 'rgb_thermal')),
                     'gps_data': None,
                 })
 
@@ -686,7 +808,7 @@ class WildfireServer:
                     'breakdown': state.breakdown,
                     'fire_count': state.fire_count,
                     'temperature': temp_stats,
-                    'thresholds': self._thresholds(),
+                    'thresholds': self._thresholds(unit.get('kind', 'rgb_thermal')),
                     'gps_data': state.latest_gps_data
                 })
 
@@ -856,6 +978,20 @@ class WildfireServer:
                 headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
             )
 
+    def _notify_phone_fire(self, unit_id, confidence):
+        """Desktop toast for an rgb_only (phone) unit's fire alert. Worded
+        to make clear this is an unconfirmed candidate -- no thermal sensor
+        means no corroboration -- distinct from a Pi/drone confirmed fire,
+        which has no notification hook yet."""
+        try:
+            from win11toast import notify
+            notify(
+                title='Possible Wildfire (Unconfirmed)',
+                body=f'Phone unit {unit_id} flagged a possible fire (confidence {confidence:.2f}). No thermal sensor -- needs drone confirmation.',
+            )
+        except Exception as e:
+            logger.error(f"Failed to send phone-fire desktop notification: {e}")
+
     def _encode_image(self, img, is_bgr=False):
         """Encode image to base64 string"""
         if img is None:
@@ -902,6 +1038,7 @@ class WildfireServer:
                         continue
 
                     with state.lock:
+                        kind = state.kind
                         rgb_frame = state.latest_rgb
                         thermal_frame = state.latest_thermal
                         gps_data = state.latest_gps_data
@@ -909,7 +1046,8 @@ class WildfireServer:
                         was_connected = state.connected
 
                     # Staleness reaper: catches a dead connection that never
-                    # closed cleanly (network drop, Pi crash).
+                    # closed cleanly (network drop, Pi crash, or a phone
+                    # that just stopped POSTing frames).
                     if was_connected and time.monotonic() - last_seen > UNIT_OFFLINE_TIMEOUT_SECONDS:
                         with state.lock:
                             state.connected = False
@@ -920,18 +1058,25 @@ class WildfireServer:
                     if rgb_frame is None and thermal_frame is None:
                         continue
 
-                    # Flip images upside down (rotate 180 degrees vertically)
-                    if rgb_frame is not None:
-                        rgb_frame = cv2.flip(rgb_frame, 0)
-                    if thermal_frame is not None:
-                        thermal_frame = cv2.flip(thermal_frame, 0)
+                    # Flip images upside down (rotate 180 degrees vertically) --
+                    # only the Pi rig is physically mounted upside down; a
+                    # handheld/propped-up phone (kind='rgb_only') isn't.
+                    if kind != 'rgb_only':
+                        if rgb_frame is not None:
+                            rgb_frame = cv2.flip(rgb_frame, 0)
+                        if thermal_frame is not None:
+                            thermal_frame = cv2.flip(thermal_frame, 0)
 
                     # Process frames through the shared processors
                     thermal_viz, thermal_conf = self.thermal_processor.process(thermal_frame)
                     rgb_viz, fire_conf, smoke_conf = self.rgb_processor.process(rgb_frame)
 
-                    final_conf, breakdown = self.fusion.fuse(thermal_conf, fire_conf, smoke_conf)
-                    is_fire = final_conf >= self.fusion.FIRE_DETECTION_THRESHOLD
+                    final_conf, breakdown = self.fusion.fuse(thermal_conf, fire_conf, smoke_conf, kind=kind)
+                    fire_threshold = (
+                        self.fusion.RGB_ONLY_FIRE_DETECTION_THRESHOLD if kind == 'rgb_only'
+                        else self.fusion.FIRE_DETECTION_THRESHOLD
+                    )
+                    is_fire = final_conf >= fire_threshold
 
                     if thermal_conf > 0:
                         status = "THERMAL ALERT" if thermal_conf >= self.fusion.THERMAL_ALERT_THRESHOLD else "thermal"
@@ -943,9 +1088,10 @@ class WildfireServer:
                         status = "RGB SMOKE ALERT" if smoke_conf >= self.fusion.RGB_SMOKE_ALERT_THRESHOLD else "rgb_smoke"
                         logger.info(f"[{unit_id}] {status}: {smoke_conf:.2f} (threshold: {self.fusion.RGB_SMOKE_ALERT_THRESHOLD})")
 
-                    if final_conf >= self.fusion.FIRE_DETECTION_THRESHOLD:
-                        logger.warning(f"[{unit_id}] FIRE DETECTION THRESHOLD MET: Final confidence {final_conf:.2f} >= {self.fusion.FIRE_DETECTION_THRESHOLD}")
+                    if is_fire:
+                        logger.warning(f"[{unit_id}] FIRE DETECTION THRESHOLD MET: Final confidence {final_conf:.2f} >= {fire_threshold}")
 
+                    newly_detected = False
                     with state.lock:
                         state.latest_rgb_viz = rgb_viz
                         state.latest_thermal_viz = thermal_viz
@@ -954,8 +1100,12 @@ class WildfireServer:
                         state.breakdown = breakdown
                         if is_fire and not state.fire_detected:
                             state.fire_count += 1
+                            newly_detected = True
                             logger.critical(f"[{unit_id}] FIRE ALERT #{state.fire_count} DETECTED! Final: {final_conf:.2f} | Thermal: {thermal_conf:.2f}, Fire: {fire_conf:.2f}, Smoke: {smoke_conf:.2f}")
                         state.fire_detected = is_fire
+
+                    if newly_detected and kind == 'rgb_only':
+                        self._notify_phone_fire(unit_id, final_conf)
 
                     self.saver.save_with_metadata(unit_id, state, rgb_viz, thermal_viz, thermal_frame, is_fire, gps_data)
 

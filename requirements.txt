@@ -6,3 +6,4 @@ apscheduler
 win11toast
 pyserial
 pynmea2
+requests

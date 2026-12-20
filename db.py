@@ -44,7 +44,8 @@ def init_db():
                 lon         REAL,
                 created_at  TEXT NOT NULL,
                 last_seen   TEXT,
-                status      TEXT NOT NULL DEFAULT 'awaiting_connection'
+                status      TEXT NOT NULL DEFAULT 'awaiting_connection',
+                kind        TEXT NOT NULL DEFAULT 'rgb_thermal'
             );
 
             CREATE TABLE IF NOT EXISTS prediction_runs (
@@ -66,6 +67,11 @@ def init_db():
             );
             """
         )
+        # Migration for a units table created before the `kind` column existed --
+        # CREATE TABLE IF NOT EXISTS above is a no-op against an existing file.
+        existing_cols = {row['name'] for row in conn.execute("PRAGMA table_info(units)").fetchall()}
+        if 'kind' not in existing_cols:
+            conn.execute("ALTER TABLE units ADD COLUMN kind TEXT NOT NULL DEFAULT 'rgb_thermal'")
         conn.commit()
 
 
@@ -80,16 +86,19 @@ def next_unit_id() -> str:
     return f"unit-{n:03d}"
 
 
-def create_unit(name: str, lat, lon, unit_id: str = None) -> dict:
+def create_unit(name: str, lat, lon, unit_id: str = None, kind: str = 'rgb_thermal') -> dict:
     """Create a unit. If unit_id is given (e.g. a Pi auto-registering itself
-    with an id it already carries), use it as-is instead of generating one."""
+    with an id it already carries), use it as-is instead of generating one.
+    kind is 'rgb_thermal' (Pi ground sensor or drone) or 'rgb_only' (phone/
+    IP-cam -- no thermal corroboration, so its fire alerts are candidates
+    for drone confirmation rather than standalone confirmed fires)."""
     conn = get_connection()
     with _WRITE_LOCK:
         uid = unit_id or next_unit_id()
         created_at = _now()
         conn.execute(
-            "INSERT INTO units (unit_id, name, lat, lon, created_at, status) VALUES (?, ?, ?, ?, ?, 'awaiting_connection')",
-            (uid, name, lat, lon, created_at),
+            "INSERT INTO units (unit_id, name, lat, lon, created_at, status, kind) VALUES (?, ?, ?, ?, ?, 'awaiting_connection', ?)",
+            (uid, name, lat, lon, created_at, kind),
         )
         conn.commit()
     return get_unit(uid)
